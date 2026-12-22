@@ -498,3 +498,75 @@ class TestChatStream:
         assert 'data: {"token": " on key 2"}' in resp.text
         assert "data: [DONE]" in resp.text
         assert call_count == 2
+
+    @patch("app.services.llm_service.litellm.acompletion")
+    def test_stream_does_not_failover_mid_stream(self, mock_llm, client):
+        """If key 1 fails after emitting tokens, do NOT splice key 2's response onto it."""
+        from litellm.exceptions import ServiceUnavailableError
+
+        call_count = 0
+
+        async def broken_mid_stream(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            async def gen():
+                chunk = MagicMock()
+                choice = MagicMock()
+                choice.delta = MagicMock()
+                choice.delta.content = "Partial"
+                chunk.choices = [choice]
+                chunk.usage = None
+                yield chunk
+                raise ServiceUnavailableError(
+                    message="Connection dropped", model=settings.GEMINI_MODEL, llm_provider="google"
+                )
+            return gen()
+
+        mock_llm.side_effect = broken_mid_stream
+
+        resp = client.post(
+            "/chat/stream",
+            json={"session_id": "s-stream-mid-fail", "message": "Drop mid-stream"},
+        )
+        assert resp.status_code == 200
+        assert call_count == 1
+        assert '"error"' in resp.text
+        assert "data: [DONE]" not in resp.text
+        # Incomplete stream must NOT be persisted as a completed assistant turn
+        hist_resp = client.get("/sessions/s-stream-mid-fail/messages")
+        assert hist_resp.status_code == 404
+
+    @patch("app.services.llm_service.litellm.acompletion")
+    def test_stream_empty_response_fails_over_and_errors(self, mock_llm, client):
+        """Empty stream output must not be saved as an empty assistant message."""
+        from tests.conftest import make_mock_stream
+
+        mock_llm.side_effect = lambda **kwargs: make_mock_stream([])
+        resp = client.post(
+            "/chat/stream",
+            json={"session_id": "s-stream-empty", "message": "Empty reply"},
+        )
+        assert resp.status_code == 200
+        assert '"error"' in resp.text
+        assert "data: [DONE]" not in resp.text
+        assert client.get("/sessions/s-stream-empty/messages").status_code == 404
+
+    def test_scrub_secrets_redacts_aq_and_aiza_keys(self):
+        from app.services.llm_service import scrub_secrets
+
+        sample = (
+            "Auth error with AQ.FakeTestKeyForScrubbing1234567890abcdefghijk "
+            "and AIzaSySecretRealKey1234567890abcdef1234"
+        )
+        scrubbed = scrub_secrets(sample)
+        assert "AQ.FakeTest" not in scrubbed
+        assert "AIzaSySecret" not in scrubbed
+        assert scrubbed.count("[REDACTED_KEY]") == 2
+
+    def test_cors_origins_strips_trailing_slash(self):
+        from app.config import parse_cors_origins
+
+        assert parse_cors_origins("https://my-app.vercel.app/, http://localhost:5173/") == [
+            "https://my-app.vercel.app",
+            "http://localhost:5173",
+        ]

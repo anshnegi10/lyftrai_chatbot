@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """FastAPI route definitions."""
 
+import asyncio
 import json
 import logging
 import re
@@ -27,6 +28,8 @@ from app.services import conversation_service as conv_svc
 from app.services.llm_service import (
     AllProvidersFailedError,
     ProviderClientError,
+    StreamInterruptedError,
+    _friendly_message_for_category,
     call_with_failover,
     parse_simulate_header,
     stream_with_failover,
@@ -198,10 +201,12 @@ async def chat_stream(
     if is_simulation:
         simulate_failures = parse_simulate_header(x_simulate_failure)
 
-    # Load bounded conversation history for context window safety
+    # Load bounded conversation history BEFORE entering the streaming response
+    # and capture the engine bind so persistence uses a fresh session after streaming completes.
     history = conv_svc.get_session_history(
         request.session_id, db, limit=settings.MAX_HISTORY_MESSAGES
     )
+    db_bind = db.get_bind()
 
     # Build messages
     messages = _build_messages(request.system_prompt, history, request.message)
@@ -215,41 +220,43 @@ async def chat_stream(
         messages = messages + [nonce_msg]
 
     async def sse_event_generator():
-        accumulated_text = []
         try:
             async for event in stream_with_failover(
                 messages=messages,
                 simulate_failures=simulate_failures,
             ):
                 if await raw_request.is_disconnected():
-                    logger.info("Client disconnected during stream for session %s", request.session_id)
+                    logger.info(
+                        "Client disconnected during stream for session %s", request.session_id
+                    )
                     return
 
                 if event["type"] == "token":
-                    token = event["token"]
-                    accumulated_text.append(token)
-                    payload = json.dumps({"token": token})
+                    payload = json.dumps({"token": event["token"]})
                     yield f"data: {payload}\n\n"
 
                 elif event["type"] == "done":
                     full_reply = event["full_text"]
                     elapsed_ms = int((time.monotonic() - start_time) * 1000)
 
-                    # Atomically save turn in DB only on full successful stream completion
-                    try:
-                        conv_svc.save_conversation_turn(
-                            session_id=request.session_id,
-                            user_content=request.message,
-                            assistant_content=full_reply,
-                            assistant_metadata={
-                                "resolution_source": "LIVE_INFERENCE",
-                                "input_tokens": event["input_tokens"],
-                                "output_tokens": event["output_tokens"],
-                            },
-                            db=db,
-                        )
-                    except Exception as persist_err:
-                        logger.error("Failed to persist streaming turn: %s", persist_err)
+                    # Persist turn atomically ONLY on full, non-empty stream completion
+                    # using a fresh SQLAlchemy session bound to the same engine.
+                    if full_reply.strip():
+                        try:
+                            with Session(bind=db_bind) as save_db:
+                                conv_svc.save_conversation_turn(
+                                    session_id=request.session_id,
+                                    user_content=request.message,
+                                    assistant_content=full_reply,
+                                    assistant_metadata={
+                                        "resolution_source": "LIVE_INFERENCE",
+                                        "input_tokens": event["input_tokens"],
+                                        "output_tokens": event["output_tokens"],
+                                    },
+                                    db=save_db,
+                                )
+                        except Exception as persist_err:
+                            logger.error("Failed to persist streaming turn: %s", persist_err)
 
                     meta = {
                         "resolution_source": "LIVE_INFERENCE",
@@ -264,22 +271,34 @@ async def chat_stream(
                     yield "data: [DONE]\n\n"
                     return
 
-        except AllProvidersFailedError:
-            err_payload = json.dumps({"error": "All AI providers are currently unavailable. Please try again later."})
+        except asyncio.CancelledError:
+            logger.info("Stream cancelled by client for session %s", request.session_id)
+            return
+        except StreamInterruptedError as sie:
+            err_payload = json.dumps({"error": sie.message, "fallback_eligible": False})
+            yield f"data: {err_payload}\n\n"
+        except AllProvidersFailedError as afe:
+            err_payload = json.dumps({
+                "error": _friendly_message_for_category(afe.category),
+                "fallback_eligible": False,
+            })
             yield f"data: {err_payload}\n\n"
         except ProviderClientError as pce:
-            err_payload = json.dumps({"error": pce.message})
+            err_payload = json.dumps({"error": pce.message, "fallback_eligible": False})
             yield f"data: {err_payload}\n\n"
         except Exception as exc:
             logger.error("Streaming error: %s", exc)
-            err_payload = json.dumps({"error": "Connection interrupted. Please try again."})
+            err_payload = json.dumps({
+                "error": "Connection interrupted. Please try again.",
+                "fallback_eligible": False,
+            })
             yield f"data: {err_payload}\n\n"
 
     return StreamingResponse(
         sse_event_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
@@ -292,7 +311,7 @@ async def chat_stream(
 
 
 @router.get("/sessions/{session_id}/messages", response_model=SessionHistory)
-async def get_session_messages(session_id: str, db: Session = Depends(get_db)):
+def get_session_messages(session_id: str, db: Session = Depends(get_db)):
     if not SESSION_ID_PATTERN.match(session_id):
         raise HTTPException(status_code=400, detail="Invalid session_id format")
 

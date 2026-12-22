@@ -538,14 +538,14 @@ class TestExtendedFailoverScenarios:
         assert meta["fallback_attempts"] == 1
 
     @patch("app.services.llm_service.litellm.acompletion", new_callable=AsyncMock)
-    def test_model_selection_uses_gemini_3_5_flash(self, mock_llm, client):
-        """The model passed to litellm must be gemini/gemini-3.5-flash."""
+    def test_model_selection_uses_gemini_3_1_flash_lite(self, mock_llm, client):
+        """The model passed to litellm must match the configured GEMINI_MODEL (default gemini/gemini-3.1-flash-lite)."""
         mock_llm.return_value = make_mock_response(content="ok")
         resp = client.post("/chat", json={"session_id": "s-model-check", "message": "ping"})
         assert resp.status_code == 200
         called_model = mock_llm.call_args[1]["model"]
-        assert called_model == "gemini/gemini-3.5-flash"
-        assert resp.json()["metadata"]["model"] == "gemini/gemini-3.5-flash"
+        assert called_model == config.settings.GEMINI_MODEL
+        assert resp.json()["metadata"]["model"] == config.settings.GEMINI_MODEL
 
     @patch("app.services.llm_service.litellm.acompletion", new_callable=AsyncMock)
     def test_cache_hit_metadata_has_null_key_and_zero_fallback(self, mock_llm, client):

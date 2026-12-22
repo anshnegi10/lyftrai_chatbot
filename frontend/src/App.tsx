@@ -75,36 +75,63 @@ function App() {
   activeSessionIdRef.current = sessionId;
 
   const inFlightAbortRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef<boolean>(false);
+  const sessionMutationVersionRef = useRef<number>(0);
+  const coldStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearColdStartTimer = useCallback(() => {
+    if (coldStartTimerRef.current) {
+      clearTimeout(coldStartTimerRef.current);
+      coldStartTimerRef.current = null;
+    }
+  }, []);
 
   // Restore session history on mount / sessionId change
   useEffect(() => {
     let isCancelled = false;
     const targetSession = sessionId;
+    const mutationVersionAtStart = sessionMutationVersionRef.current;
 
     async function restoreHistory() {
       try {
         const data = await getSessionMessages(targetSession);
-        if (isCancelled || activeSessionIdRef.current !== targetSession) return;
+        if (
+          isCancelled ||
+          activeSessionIdRef.current !== targetSession ||
+          sessionMutationVersionRef.current !== mutationVersionAtStart
+        ) {
+          return;
+        }
 
         const restored: Message[] = data.messages.map((m, idx) => ({
           id: `restored-${idx}-${uuidv4().slice(0, 4)}`,
           role: m.role as 'user' | 'assistant',
           content: m.content,
-          metadata: m.metadata ? {
-            ...m.metadata,
-            model: (m.metadata as any).model || 'gemini',
-            latency_ms: (m.metadata as any).latency_ms || 0,
-            input_tokens: m.metadata.input_tokens || 0,
-            output_tokens: m.metadata.output_tokens || 0,
-            key_id: (m.metadata as any).key_id || null,
-            fallback_attempts: (m.metadata as any).fallback_attempts || 0,
-            resolution_source: (m.metadata.resolution_source as any) || 'LIVE_INFERENCE',
-          } : undefined,
+          metadata: m.metadata
+            ? {
+                resolution_source:
+                  (m.metadata.resolution_source as MessageMetadata['resolution_source']) ||
+                  'LIVE_INFERENCE',
+                model: m.metadata.model,
+                latency_ms: m.metadata.latency_ms,
+                input_tokens: m.metadata.input_tokens,
+                output_tokens: m.metadata.output_tokens,
+                key_id: m.metadata.key_id,
+                fallback_attempts: m.metadata.fallback_attempts,
+              }
+            : undefined,
           timestamp: new Date(),
         }));
         setMessages(restored);
+        setError(null);
       } catch (err: any) {
-        if (isCancelled || activeSessionIdRef.current !== targetSession) return;
+        if (
+          isCancelled ||
+          activeSessionIdRef.current !== targetSession ||
+          sessionMutationVersionRef.current !== mutationVersionAtStart
+        ) {
+          return;
+        }
         if (err?.response?.status === 404) {
           setMessages([]);
         } else {
@@ -120,16 +147,28 @@ function App() {
     };
   }, [sessionId]);
 
-  const handleSystemPromptChange = useCallback((prompt: string) => {
-    setSystemPrompt(prompt);
-    setStoredPrompt(sessionId, prompt);
-  }, [sessionId]);
+  useEffect(() => {
+    return () => {
+      clearColdStartTimer();
+      inFlightAbortRef.current?.abort();
+    };
+  }, [clearColdStartTimer]);
+
+  const handleSystemPromptChange = useCallback(
+    (prompt: string) => {
+      setSystemPrompt(prompt);
+      setStoredPrompt(sessionId, prompt);
+    },
+    [sessionId]
+  );
 
   const handleNewChat = useCallback(() => {
+    clearColdStartTimer();
     if (inFlightAbortRef.current) {
       inFlightAbortRef.current.abort();
       inFlightAbortRef.current = null;
     }
+    inFlightRef.current = false;
 
     const freshId = generateSessionId();
     setStoredSessionId(freshId);
@@ -145,95 +184,96 @@ function App() {
     setLastFailedMessage(null);
     setIsLoading(false);
     setLoadingStatus(undefined);
-  }, []);
+  }, [clearColdStartTimer]);
 
   const handleStop = useCallback(() => {
+    clearColdStartTimer();
     if (inFlightAbortRef.current) {
       inFlightAbortRef.current.abort();
       inFlightAbortRef.current = null;
     }
+    inFlightRef.current = false;
     setIsLoading(false);
     setLoadingStatus(undefined);
     setMessages((prev) =>
-      prev.map((m) => (m.isStreaming ? { ...m, isStreaming: false } : m))
+      prev
+        .filter((m) => !(m.isStreaming && !m.content))
+        .map((m) =>
+          m.isStreaming
+            ? { ...m, isLoading: false, isStreaming: false, isStopped: true }
+            : m
+        )
     );
-  }, []);
+  }, [clearColdStartTimer]);
 
-  const handleSend = useCallback(async (messageText: string) => {
-    const trimmed = messageText.trim();
-    if (!trimmed || isLoading) return;
+  const executeSend = useCallback(
+    async (messageText: string, options?: { replaceLastAssistant?: boolean }) => {
+      const trimmed = messageText.trim();
+      if (!trimmed || inFlightRef.current) return;
 
-    const targetSessionId = sessionId;
+      const targetSessionId = activeSessionIdRef.current;
+      const replaceLastAssistant = Boolean(options?.replaceLastAssistant);
+      sessionMutationVersionRef.current += 1;
 
-    const userMessage: Message = {
-      id: uuidv4(),
-      role: 'user',
-      content: trimmed,
-      timestamp: new Date(),
-    };
+      const assistantMsgId = uuidv4();
+      const assistantPlaceholder: Message = {
+        id: assistantMsgId,
+        role: 'assistant',
+        content: '',
+        timestamp: new Date(),
+        isLoading: true,
+        isStreaming: true,
+      };
 
-    const assistantMsgId = uuidv4();
-    const assistantPlaceholder: Message = {
-      id: assistantMsgId,
-      role: 'assistant',
-      content: '',
-      timestamp: new Date(),
-      isLoading: true,
-      isStreaming: true,
-    };
+      if (replaceLastAssistant) {
+        setMessages((prev) => {
+          const copy = [...prev];
+          if (copy.length > 0 && copy[copy.length - 1].role === 'assistant') {
+            copy.pop();
+          }
+          return [...copy, assistantPlaceholder];
+        });
+      } else {
+        const userMessage: Message = {
+          id: uuidv4(),
+          role: 'user',
+          content: trimmed,
+          timestamp: new Date(),
+        };
+        setMessages((prev) => [...prev, userMessage, assistantPlaceholder]);
+        setInputValue('');
+      }
 
-    setMessages((prev) => [...prev, userMessage, assistantPlaceholder]);
-    setInputValue('');
-    setIsLoading(true);
-    setLoadingStatus('Connecting to Lyftr AI...');
-    setError(null);
-    setLastFailedMessage(null);
+      inFlightRef.current = true;
+      setIsLoading(true);
+      setLoadingStatus('Connecting to Lyftr AI...');
+      setError(null);
+      setLastFailedMessage(null);
 
-    const abortController = new AbortController();
-    inFlightAbortRef.current = abortController;
+      clearColdStartTimer();
+      coldStartTimerRef.current = setTimeout(() => {
+        if (inFlightRef.current && activeSessionIdRef.current === targetSessionId) {
+          setLoadingStatus('Waking up server or waiting for AI provider...');
+        }
+      }, 6000);
 
-    let accumulatedContent = '';
-    let receivedAnyToken = false;
-    let finalMetadata: MessageMetadata | undefined = undefined;
+      const abortController = new AbortController();
+      inFlightAbortRef.current = abortController;
 
-    // Direct path if sendMessage is mocked in test environment
-    if ((sendMessage as any)?.mock) {
-      try {
-        const response = await sendMessage(
-          {
-            session_id: targetSessionId,
-            message: trimmed,
-            system_prompt: systemPrompt || undefined,
-          },
-          undefined,
-          abortController.signal
-        );
+      let accumulatedContent = '';
+      let receivedAnyToken = false;
+      let finalMetadata: MessageMetadata | undefined = undefined;
+
+      const applyError = (errText: string) => {
         if (activeSessionIdRef.current !== targetSessionId) return;
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantMsgId
-              ? {
-                  ...msg,
-                  content: response.reply,
-                  metadata: response.metadata,
-                  isLoading: false,
-                  isStreaming: false,
-                }
-              : msg
-          )
-        );
-      } catch (err: any) {
-        if (activeSessionIdRef.current !== targetSessionId) return;
-        if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
-        const errorMsg = getErrorMessage(err);
-        setError(errorMsg);
+        setError(errText);
         setLastFailedMessage(trimmed);
         setMessages((prev) =>
           prev.map((msg) =>
             msg.id === assistantMsgId
               ? {
                   ...msg,
-                  content: `❌ ${errorMsg}`,
+                  content: accumulatedContent || errText,
                   isLoading: false,
                   isStreaming: false,
                   isError: true,
@@ -241,186 +281,136 @@ function App() {
               : msg
           )
         );
+      };
+
+      try {
+        await streamMessage(
+          {
+            session_id: targetSessionId,
+            message: trimmed,
+            system_prompt: systemPrompt || undefined,
+          },
+          (token: string) => {
+            if (activeSessionIdRef.current !== targetSessionId) return;
+            if (!receivedAnyToken) {
+              receivedAnyToken = true;
+              clearColdStartTimer();
+              setLoadingStatus(undefined);
+            }
+            accumulatedContent += token;
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === assistantMsgId
+                  ? { ...msg, content: accumulatedContent, isLoading: false, isStreaming: true }
+                  : msg
+              )
+            );
+          },
+          (meta: MessageMetadata) => {
+            finalMetadata = meta;
+          },
+          () => {
+            if (activeSessionIdRef.current !== targetSessionId) return;
+            clearColdStartTimer();
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === assistantMsgId
+                  ? {
+                      ...msg,
+                      content: accumulatedContent,
+                      isLoading: false,
+                      isStreaming: false,
+                      metadata: finalMetadata,
+                    }
+                  : msg
+              )
+            );
+          },
+          async (streamError: string, fallbackEligible?: boolean) => {
+            if (activeSessionIdRef.current !== targetSessionId || abortController.signal.aborted) {
+              return;
+            }
+            // Only fall back to synchronous POST /chat if streaming transport itself is unsupported
+            if (!receivedAnyToken && fallbackEligible) {
+              setLoadingStatus('Streaming unavailable — retrying standard mode...');
+              try {
+                const res = await sendMessage(
+                  {
+                    session_id: targetSessionId,
+                    message: trimmed,
+                    system_prompt: systemPrompt || undefined,
+                  },
+                  undefined,
+                  abortController.signal
+                );
+                if (activeSessionIdRef.current !== targetSessionId) return;
+                clearColdStartTimer();
+                setError(null);
+                setMessages((prev) =>
+                  prev.map((msg) =>
+                    msg.id === assistantMsgId
+                      ? {
+                          ...msg,
+                          content: res.reply,
+                          metadata: res.metadata,
+                          isLoading: false,
+                          isStreaming: false,
+                        }
+                      : msg
+                  )
+                );
+                return;
+              } catch (fallbackErr: any) {
+                if (activeSessionIdRef.current !== targetSessionId) return;
+                if (fallbackErr?.name === 'CanceledError' || fallbackErr?.code === 'ERR_CANCELED') {
+                  return;
+                }
+                applyError(getErrorMessage(fallbackErr));
+                return;
+              }
+            }
+
+            applyError(streamError);
+          },
+          abortController.signal
+        );
+      } catch (err: any) {
+        if (activeSessionIdRef.current !== targetSessionId) return;
+        if (err?.name === 'AbortError' || abortController.signal.aborted) return;
+        applyError(getErrorMessage(err));
       } finally {
+        clearColdStartTimer();
+        if (inFlightAbortRef.current === abortController) {
+          inFlightAbortRef.current = null;
+          inFlightRef.current = false;
+        }
         if (activeSessionIdRef.current === targetSessionId) {
           setIsLoading(false);
           setLoadingStatus(undefined);
         }
-        if (inFlightAbortRef.current === abortController) {
-          inFlightAbortRef.current = null;
-        }
       }
-      return;
-    }
+    },
+    [systemPrompt, clearColdStartTimer]
+  );
 
-    try {
-      await streamMessage(
-        {
-          session_id: targetSessionId,
-          message: trimmed,
-          system_prompt: systemPrompt || undefined,
-        },
-        (token: string) => {
-          if (activeSessionIdRef.current !== targetSessionId) return;
-          if (!receivedAnyToken) {
-            receivedAnyToken = true;
-            setLoadingStatus(undefined);
-          }
-          accumulatedContent += token;
-          setMessages((prev) =>
-            prev.map((msg) =>
-              msg.id === assistantMsgId
-                ? { ...msg, content: accumulatedContent, isLoading: false, isStreaming: true }
-                : msg
-            )
-          );
-        },
-        (meta: MessageMetadata) => {
-          finalMetadata = meta;
-        },
-        () => {
-          if (activeSessionIdRef.current !== targetSessionId) return;
-          setMessages((prev) =>
-            prev.map((msg) =>
-              msg.id === assistantMsgId
-                ? {
-                    ...msg,
-                    content: accumulatedContent,
-                    isLoading: false,
-                    isStreaming: false,
-                    metadata: finalMetadata,
-                  }
-                : msg
-            )
-          );
-        },
-        async (streamError: string) => {
-          // If streaming failed before any tokens, fallback to regular HTTP POST /chat
-          if (!receivedAnyToken && !abortController.signal.aborted) {
-            setLoadingStatus('Preparing response (fallback)...');
-            try {
-              const res = await sendMessage(
-                {
-                  session_id: targetSessionId,
-                  message: trimmed,
-                  system_prompt: systemPrompt || undefined,
-                },
-                undefined,
-                abortController.signal
-              );
-              if (activeSessionIdRef.current !== targetSessionId) return;
-
-              setMessages((prev) =>
-                prev.map((msg) =>
-                  msg.id === assistantMsgId
-                    ? {
-                        ...msg,
-                        content: res.reply,
-                        metadata: res.metadata,
-                        isLoading: false,
-                        isStreaming: false,
-                      }
-                    : msg
-                )
-              );
-              return;
-            } catch (fallbackErr: any) {
-              if (activeSessionIdRef.current !== targetSessionId) return;
-              if (fallbackErr?.name === 'CanceledError' || fallbackErr?.code === 'ERR_CANCELED') return;
-              const errText = getErrorMessage(fallbackErr);
-              setError(errText);
-              setLastFailedMessage(trimmed);
-              setMessages((prev) =>
-                prev.map((msg) =>
-                  msg.id === assistantMsgId
-                    ? {
-                        ...msg,
-                        content: `❌ ${errText}`,
-                        isLoading: false,
-                        isStreaming: false,
-                        isError: true,
-                      }
-                    : msg
-                )
-              );
-              return;
-            }
-          }
-
-          if (activeSessionIdRef.current !== targetSessionId) return;
-          setError(streamError);
-          setLastFailedMessage(trimmed);
-          setMessages((prev) =>
-            prev.map((msg) =>
-              msg.id === assistantMsgId
-                ? {
-                    ...msg,
-                    content: accumulatedContent || `❌ ${streamError}`,
-                    isLoading: false,
-                    isStreaming: false,
-                    isError: true,
-                  }
-                : msg
-            )
-          );
-        },
-        abortController.signal
-      );
-    } catch (err: any) {
-      if (activeSessionIdRef.current !== targetSessionId) return;
-      if (err?.name === 'AbortError' || abortController.signal.aborted) return;
-
-      const errorMsg = getErrorMessage(err);
-      setError(errorMsg);
-      setLastFailedMessage(trimmed);
-
-      setMessages((prev) =>
-        prev.map((msg) =>
-          msg.id === assistantMsgId
-            ? {
-                ...msg,
-                content: `❌ ${errorMsg}`,
-                isLoading: false,
-                isStreaming: false,
-                isError: true,
-              }
-            : msg
-        )
-      );
-    } finally {
-      if (activeSessionIdRef.current === targetSessionId) {
-        setIsLoading(false);
-        setLoadingStatus(undefined);
-      }
-      if (inFlightAbortRef.current === abortController) {
-        inFlightAbortRef.current = null;
-      }
-    }
-  }, [sessionId, systemPrompt, isLoading]);
+  const handleSend = useCallback(
+    (messageText: string) => executeSend(messageText),
+    [executeSend]
+  );
 
   const handleRegenerate = useCallback(() => {
-    // Find the last user message
     const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
     if (!lastUserMsg) return;
-
-    // Remove the last assistant message and resend
-    setMessages((prev) => {
-      const copy = [...prev];
-      if (copy.length > 0 && copy[copy.length - 1].role === 'assistant') {
-        copy.pop();
-      }
-      return copy;
-    });
-
-    handleSend(lastUserMsg.content);
-  }, [messages, handleSend]);
+    executeSend(lastUserMsg.content, { replaceLastAssistant: true });
+  }, [messages, executeSend]);
 
   const handleRetryFailed = useCallback(() => {
-    if (lastFailedMessage) {
-      setError(null);
-      handleSend(lastFailedMessage);
-    }
-  }, [lastFailedMessage, handleSend]);
+    const retryText =
+      lastFailedMessage || [...messages].reverse().find((m) => m.role === 'user')?.content;
+    if (!retryText) return;
+    setError(null);
+    executeSend(retryText, { replaceLastAssistant: true });
+  }, [lastFailedMessage, messages, executeSend]);
 
   const handleSuggestedPrompt = useCallback((prompt: string) => {
     setInputValue(prompt);
@@ -455,6 +445,7 @@ function App() {
         {/* Mobile top navigation header */}
         <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--border-subtle)] md:hidden bg-[var(--surface)]">
           <button
+            type="button"
             onClick={() => setIsSidebarOpen((prev) => !prev)}
             className="p-1.5 text-slate-400 hover:text-slate-100 hover:bg-[var(--surface-3)] rounded-lg transition-colors"
             aria-label="Toggle navigation menu"
@@ -467,8 +458,10 @@ function App() {
         {/* Chat message display area */}
         <ChatWindow
           messages={messages}
+          sessionId={sessionId}
           onSuggestedPrompt={handleSuggestedPrompt}
           onRegenerate={handleRegenerate}
+          onRetry={handleRetryFailed}
           onFollowUp={handleSend}
           loadingStatus={loadingStatus}
         />

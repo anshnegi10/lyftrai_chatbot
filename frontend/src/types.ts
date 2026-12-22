@@ -6,17 +6,18 @@ export interface Message {
   timestamp: Date;
   isLoading?: boolean;
   isStreaming?: boolean;
+  isStopped?: boolean;
   isError?: boolean;
 }
 
 export interface MessageMetadata {
   resolution_source: 'LIVE_INFERENCE' | 'LLM_CACHE';
-  model: string;
-  latency_ms: number;
-  input_tokens: number;
-  output_tokens: number;
-  key_id: string | null;
-  fallback_attempts: number;
+  model?: string;
+  latency_ms?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  key_id?: string | null;
+  fallback_attempts?: number;
 }
 
 export interface ChatRequest {

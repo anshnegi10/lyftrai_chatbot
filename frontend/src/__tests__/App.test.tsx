@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import App from '../App';
+import { MessageBubble } from '../components/MessageBubble';
 import * as client from '../api/client';
 
 describe('Frontend App Component & Persistence', () => {
@@ -22,7 +23,6 @@ describe('Frontend App Component & Persistence', () => {
 
     unmount();
 
-    // Second render reuses stored session ID
     render(<App />);
     expect(localStorage.getItem('lyftr_session_id')).toBe(storedSession);
   });
@@ -35,15 +35,11 @@ describe('Frontend App Component & Persistence', () => {
         { role: 'user', content: 'What is the capital of Italy?' },
         {
           role: 'assistant',
-          content: 'The capital of Italy is Rome.',
+          content: 'The capital of Italy is **Rome**.',
           metadata: {
             resolution_source: 'LIVE_INFERENCE',
-            model: 'gemini/gemini-2.0-flash',
-            latency_ms: 250,
             input_tokens: 15,
             output_tokens: 8,
-            key_id: 'key_1',
-            fallback_attempts: 0,
           },
         },
       ],
@@ -53,7 +49,7 @@ describe('Frontend App Component & Persistence', () => {
 
     await waitFor(() => {
       expect(screen.getByText('What is the capital of Italy?')).toBeTruthy();
-      expect(screen.getByText('The capital of Italy is Rome.')).toBeTruthy();
+      expect(screen.getByText('Rome').tagName).toBe('STRONG');
     });
   });
 
@@ -66,7 +62,6 @@ describe('Frontend App Component & Persistence', () => {
     render(<App />);
 
     await waitFor(() => {
-      // Welcome screen with prompt suggestions is shown when empty
       expect(screen.getByRole('heading', { name: 'Lyftr AI' })).toBeTruthy();
       expect(screen.getByText('What is the capital of France?')).toBeTruthy();
     });
@@ -81,7 +76,6 @@ describe('Frontend App Component & Persistence', () => {
     await waitFor(() => {
       expect(screen.getByText(/Could not restore previous conversation from server/i)).toBeTruthy();
     });
-    // UI input remains usable
     const input = screen.getByTestId('chat-input') as HTMLTextAreaElement;
     expect(input.disabled).toBe(false);
   });
@@ -107,44 +101,77 @@ describe('Frontend App Component & Persistence', () => {
     expect(screen.queryByText('Old conversation text')).toBeNull();
   });
 
-  it('discards late responses after new chat is clicked', async () => {
-    let resolveSend: (val: any) => void;
-    const sendPromise = new Promise((resolve) => {
-      resolveSend = resolve;
+  it('streams tokens progressively and attaches final metadata', async () => {
+    vi.spyOn(client, 'getSessionMessages').mockRejectedValue({
+      response: { status: 404 },
     });
+    vi.spyOn(client, 'streamMessage').mockImplementation(
+      async (_req, onChunk, onMeta, onDone) => {
+        onChunk('Hello ');
+        onChunk('**world**!');
+        onMeta({
+          resolution_source: 'LIVE_INFERENCE',
+          model: 'gemini/gemini-3.1-flash-lite',
+          latency_ms: 420,
+          input_tokens: 12,
+          output_tokens: 4,
+          key_id: 'key_1',
+          fallback_attempts: 0,
+        });
+        onDone();
+      }
+    );
+
+    render(<App />);
+
+    const input = screen.getByTestId('chat-input');
+    fireEvent.change(input, { target: { value: 'Hi there' } });
+    fireEvent.click(screen.getByTestId('send-button'));
+
+    await waitFor(() => {
+      expect(screen.getByText('world').tagName).toBe('STRONG');
+    });
+
+    // Open collapsible Details badge
+    fireEvent.click(screen.getByRole('button', { name: /details/i }));
+    expect(screen.getByTestId('meta-source').textContent).toContain('Live');
+    expect(screen.getByTestId('meta-model').textContent).toContain('gemini-3.1-flash-lite');
+    expect(screen.getByTestId('meta-output-tokens').textContent).toContain('4');
+  });
+
+  it('discards late responses after new chat is clicked', async () => {
+    let triggerLateToken: ((t: string) => void) | undefined;
+    let triggerLateDone: (() => void) | undefined;
+    let resolveStream: (() => void) | undefined;
 
     vi.spyOn(client, 'getSessionMessages').mockResolvedValue({
       session_id: 's-wait',
       messages: [],
     });
-    vi.spyOn(client, 'sendMessage').mockReturnValue(sendPromise as any);
+    vi.spyOn(client, 'streamMessage').mockImplementation(
+      (_req, onChunk, _onMeta, onDone) => {
+        triggerLateToken = onChunk;
+        triggerLateDone = onDone;
+        return new Promise<void>((resolve) => {
+          resolveStream = resolve;
+        });
+      }
+    );
 
     render(<App />);
 
-    const input = screen.getByTestId('chat-input');
-    fireEvent.change(input, { target: { value: 'Question for session A' } });
-    const sendBtn = screen.getByTestId('send-button');
-    fireEvent.click(sendBtn);
+    fireEvent.change(screen.getByTestId('chat-input'), {
+      target: { value: 'Question for session A' },
+    });
+    fireEvent.click(screen.getByTestId('send-button'));
 
-    // Click New Chat before response arrives
-    const newChatBtn = screen.getByRole('button', { name: /new chat/i });
-    fireEvent.click(newChatBtn);
+    // Click New Chat before stream completes
+    fireEvent.click(screen.getByRole('button', { name: /new chat/i }));
 
-    // Now resolve late reply from session A
     await act(async () => {
-      resolveSend!({
-        session_id: 's-wait',
-        reply: 'Late reply from session A',
-        metadata: {
-          resolution_source: 'LIVE_INFERENCE',
-          model: 'gemini/gemini-2.0-flash',
-          latency_ms: 500,
-          input_tokens: 10,
-          output_tokens: 5,
-          key_id: 'key_1',
-          fallback_attempts: 0,
-        },
-      });
+      triggerLateToken?.('Late reply from session A');
+      triggerLateDone?.();
+      resolveStream?.();
     });
 
     await waitFor(() => {
@@ -153,44 +180,121 @@ describe('Frontend App Component & Persistence', () => {
   });
 
   it('prevents double-submit while a request is in flight', async () => {
-    let resolveCall: any;
-    const pendingPromise = new Promise((resolve) => {
-      resolveCall = resolve;
-    });
+    let resolveStream: (() => void) | undefined;
     vi.spyOn(client, 'getSessionMessages').mockResolvedValue({
       session_id: 's-double',
       messages: [],
     });
-    const sendSpy = vi.spyOn(client, 'sendMessage').mockReturnValue(pendingPromise as any);
+    const streamSpy = vi.spyOn(client, 'streamMessage').mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveStream = resolve;
+        })
+    );
 
     render(<App />);
 
-    const input = screen.getByTestId('chat-input');
-    fireEvent.change(input, { target: { value: 'Single submit check' } });
+    fireEvent.change(screen.getByTestId('chat-input'), {
+      target: { value: 'Single submit check' },
+    });
     const sendBtn = screen.getByTestId('send-button');
-
-    // Click multiple times rapidly
     fireEvent.click(sendBtn);
     fireEvent.click(sendBtn);
     fireEvent.click(sendBtn);
 
-    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(streamSpy).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      resolveCall({
-        session_id: 's-double',
-        reply: 'Answer',
-        metadata: {
-          resolution_source: 'LIVE_INFERENCE',
-          model: 'gemini/gemini-2.0-flash',
-          latency_ms: 200,
-          input_tokens: 5,
-          output_tokens: 5,
-          key_id: 'key_1',
-          fallback_attempts: 0,
-        },
-      });
+      resolveStream?.();
     });
+  });
+
+  it('regenerate replaces last assistant message without duplicating user message', async () => {
+    let callNum = 0;
+    vi.spyOn(client, 'getSessionMessages').mockRejectedValue({
+      response: { status: 404 },
+    });
+    vi.spyOn(client, 'streamMessage').mockImplementation(
+      async (_req, onChunk, _onMeta, onDone) => {
+        callNum += 1;
+        onChunk(callNum === 1 ? 'First reply' : 'Regenerated reply');
+        onDone();
+      }
+    );
+
+    render(<App />);
+
+    fireEvent.change(screen.getByTestId('chat-input'), {
+      target: { value: 'Tell me a joke' },
+    });
+    fireEvent.click(screen.getByTestId('send-button'));
+
+    await waitFor(() => {
+      expect(screen.getByText('First reply')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /regenerate/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Regenerated reply')).toBeTruthy();
+    });
+
+    expect(screen.queryByText('First reply')).toBeNull();
+    expect(screen.getAllByText('Tell me a joke')).toHaveLength(1);
+  });
+
+  it('falls back to POST /chat only when stream is fallbackEligible', async () => {
+    vi.spyOn(client, 'getSessionMessages').mockRejectedValue({
+      response: { status: 404 },
+    });
+    vi.spyOn(client, 'streamMessage').mockImplementation(
+      async (_req, _onChunk, _onMeta, _onDone, onError) => {
+        await onError('Not Found', true);
+      }
+    );
+    const sendSpy = vi.spyOn(client, 'sendMessage').mockResolvedValue({
+      session_id: 's-fb',
+      reply: 'Fallback reply works',
+      metadata: {
+        resolution_source: 'LIVE_INFERENCE',
+        model: 'gemini/gemini-3.1-flash-lite',
+        latency_ms: 150,
+        input_tokens: 5,
+        output_tokens: 3,
+        key_id: 'key_1',
+        fallback_attempts: 0,
+      },
+    });
+
+    render(<App />);
+    fireEvent.change(screen.getByTestId('chat-input'), { target: { value: 'Hello' } });
+    fireEvent.click(screen.getByTestId('send-button'));
+
+    await waitFor(() => {
+      expect(screen.getByText('Fallback reply works')).toBeTruthy();
+    });
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders fenced code blocks without a language tag and persists feedback', () => {
+    render(
+      <MessageBubble
+        sessionId="s-md"
+        isLast={true}
+        message={{
+          id: 'm-1',
+          role: 'assistant',
+          content: '```\nconst x = 1;\n```',
+          timestamp: new Date(),
+        }}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: /copy$/i })).toBeTruthy();
+    const upBtn = screen.getByRole('button', { name: /mark response helpful/i });
+    fireEvent.click(upBtn);
+    expect(upBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText(/feedback saved/i)).toBeTruthy();
   });
 });
 
@@ -220,5 +324,15 @@ describe('API Client Error Mapping', () => {
   it('maps missing response to connection error', () => {
     const err = { response: undefined, isAxiosError: true };
     expect(client.getErrorMessage(err)).toContain('Cannot connect to the backend');
+  });
+
+  it('preserves 404 detail message for retired model errors', () => {
+    const err = {
+      response: {
+        status: 404,
+        data: { detail: "The configured model 'gemini/old' was not found" },
+      },
+    };
+    expect(client.getErrorMessage(err)).toContain('gemini/old');
   });
 });

@@ -71,18 +71,23 @@ export const MessageInput: React.FC<MessageInputProps> = ({
 
             {isLoading ? (
               <button
+                type="button"
+                data-testid="stop-button"
                 onClick={onStop}
                 title="Stop generation"
+                aria-label="Stop generation"
                 className="p-2 rounded-xl bg-red-500/20 hover:bg-red-500/30 border border-red-500/30 text-red-400 hover:text-red-300 transition-all"
               >
                 <Square className="w-4 h-4 fill-current" />
               </button>
             ) : (
               <button
+                type="button"
                 data-testid="send-button"
                 onClick={handleSend}
                 disabled={!value.trim() || disabled || value.length > MAX_CHARS}
                 title="Send message (Enter)"
+                aria-label="Send message"
                 className="p-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:bg-[var(--surface-3)] disabled:cursor-not-allowed disabled:text-slate-600 text-white transition-all"
               >
                 <Send className="w-4 h-4" />

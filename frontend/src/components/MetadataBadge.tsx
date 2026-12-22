@@ -13,7 +13,12 @@ function formatMs(ms: number): string {
 
 export const MetadataBadge: React.FC<MetadataBadgeProps> = ({ metadata }) => {
   const isCache = metadata.resolution_source === 'LLM_CACHE';
-  const modelShort = metadata.model.replace('gemini/', '').replace('google/', '');
+  const modelShort = metadata.model
+    ? metadata.model.replace('gemini/', '').replace('google/', '')
+    : null;
+  const hasLatency = typeof metadata.latency_ms === 'number' && metadata.latency_ms > 0;
+  const hasTokens =
+    typeof metadata.input_tokens === 'number' || typeof metadata.output_tokens === 'number';
 
   return (
     <div className="flex flex-wrap gap-1.5 text-xs mt-1">
@@ -31,40 +36,47 @@ export const MetadataBadge: React.FC<MetadataBadgeProps> = ({ metadata }) => {
       </span>
 
       {/* Model */}
-      <span
-        data-testid="meta-model"
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-3)] text-slate-400 border border-[var(--border-subtle)]"
-      >
-        <Brain className="w-2.5 h-2.5" />
-        {modelShort}
-      </span>
+      {modelShort && (
+        <span
+          data-testid="meta-model"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-3)] text-slate-400 border border-[var(--border-subtle)]"
+        >
+          <Brain className="w-2.5 h-2.5" />
+          {modelShort}
+        </span>
+      )}
 
       {/* Latency */}
-      <span
-        data-testid="meta-latency"
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-3)] text-slate-400 border border-[var(--border-subtle)]"
-      >
-        <Clock className="w-2.5 h-2.5" />
-        {formatMs(metadata.latency_ms)}
-      </span>
+      {hasLatency && (
+        <span
+          data-testid="meta-latency"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-3)] text-slate-400 border border-[var(--border-subtle)]"
+        >
+          <Clock className="w-2.5 h-2.5" />
+          {formatMs(metadata.latency_ms!)}
+        </span>
+      )}
 
       {/* Tokens */}
-      <span
-        data-testid="meta-input-tokens"
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-3)] text-slate-400 border border-[var(--border-subtle)]"
-      >
-        <Hash className="w-2.5 h-2.5" />
-        {metadata.input_tokens}↑ {metadata.output_tokens}↓
-      </span>
+      {hasTokens && (
+        <span
+          data-testid="meta-input-tokens"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-3)] text-slate-400 border border-[var(--border-subtle)]"
+        >
+          <Hash className="w-2.5 h-2.5" />
+          {metadata.input_tokens ?? 0}↑{' '}
+          <span data-testid="meta-output-tokens">{metadata.output_tokens ?? 0}↓</span>
+        </span>
+      )}
 
       {/* Fallback indicator */}
-      {metadata.fallback_attempts > 0 && (
+      {(metadata.fallback_attempts ?? 0) > 0 && (
         <span
-          data-testid="meta-output-tokens"
+          data-testid="meta-fallback"
           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-orange-900/40 text-orange-400 border border-orange-800/40"
         >
           <AlertTriangle className="w-2.5 h-2.5" />
-          Fallback used
+          Fallback used ({metadata.fallback_attempts})
         </span>
       )}
     </div>

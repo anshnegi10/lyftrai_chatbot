@@ -15,11 +15,19 @@ DEFAULT_DEV_ORIGINS = ["http://localhost:3000", "http://localhost:5173"]
 def parse_cors_origins(v: Any) -> List[str]:
     """
     Parse CORS_ORIGINS from string (*, comma-separated, JSON array) or list.
-    Trims whitespace, drops empty items, falls back to safe local-dev origins on invalid input.
-    Never crashes.
+    Trims whitespace, strips trailing slashes (except '*'), drops empty items,
+    and falls back to safe local-dev origins on invalid input. Never crashes.
     """
     def _clean(items: list) -> List[str]:
-        cleaned = [str(x).strip() for x in items if str(x).strip()]
+        cleaned: List[str] = []
+        for x in items:
+            item = str(x).strip()
+            if not item:
+                continue
+            if item != "*":
+                item = item.rstrip("/")
+            if item:
+                cleaned.append(item)
         return cleaned if cleaned else DEFAULT_DEV_ORIGINS
 
     if isinstance(v, list):
@@ -55,14 +63,21 @@ def parse_cors_origins(v: Any) -> List[str]:
 class Settings(BaseSettings):
     GEMINI_API_KEY_1: str = ""
     GEMINI_API_KEY_2: str = ""
-    GEMINI_MODEL: str = "gemini/gemini-3.5-flash"
+    GEMINI_MODEL: str = "gemini/gemini-3.1-flash-lite"
     DATABASE_URL: str = "sqlite:///./data/app.db"
     ENABLE_FAILURE_SIMULATION: bool = False
     CORS_ORIGINS: Union[List[str], str] = ["*"]
     MAX_HISTORY_MESSAGES: int = 20
+    LLM_TIMEOUT_SECONDS: float = 20.0
     LOG_LEVEL: str = "INFO"
 
-    model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
+    # Support running from repo root (.env) or from backend/ (../.env);
+    # real environment variables always take precedence over .env files.
+    model_config = {
+        "env_file": (".env", "../.env"),
+        "env_file_encoding": "utf-8",
+        "extra": "ignore",
+    }
 
     @field_validator("GEMINI_API_KEY_1", "GEMINI_API_KEY_2", mode="before")
     @classmethod

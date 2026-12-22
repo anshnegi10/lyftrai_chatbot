@@ -5,14 +5,16 @@ import { WelcomeScreen } from './WelcomeScreen';
 
 interface ChatWindowProps {
   messages: Message[];
+  sessionId?: string;
   onSuggestedPrompt: (prompt: string) => void;
   onRegenerate?: () => void;
+  onRetry?: () => void;
   onFollowUp?: (prompt: string) => void;
   loadingStatus?: string;
 }
 
 export const ChatWindow: React.FC<ChatWindowProps> = ({
-  messages, onSuggestedPrompt, onRegenerate, onFollowUp, loadingStatus,
+  messages, sessionId, onSuggestedPrompt, onRegenerate, onRetry, onFollowUp, loadingStatus,
 }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -27,11 +29,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     return <WelcomeScreen onSuggestedPrompt={onSuggestedPrompt} />;
   }
 
-  const lastNonLoadingIdx = [...messages].reverse().findIndex(
-    (m) => m.role === 'assistant' && !m.isLoading
-  );
-  const lastAssistantIdx =
-    lastNonLoadingIdx === -1 ? -1 : messages.length - 1 - lastNonLoadingIdx;
+  const lastAssistantIdx = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'assistant' && !messages[i].isLoading) {
+        return i;
+      }
+    }
+    return -1;
+  })();
 
   return (
     <div ref={containerRef} className="flex-1 overflow-y-auto scrollbar-thin">
@@ -40,8 +45,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           <MessageBubble
             key={message.id}
             message={message}
+            sessionId={sessionId}
             isLast={idx === lastAssistantIdx}
             onRegenerate={idx === lastAssistantIdx ? onRegenerate : undefined}
+            onRetry={idx === lastAssistantIdx && message.isError ? onRetry : undefined}
             onFollowUp={idx === lastAssistantIdx ? onFollowUp : undefined}
           />
         ))}

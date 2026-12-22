@@ -1,7 +1,7 @@
 import axios, { AxiosError } from 'axios';
 import { ChatRequest, ChatResponse, MessageMetadata } from '../types';
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+export const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/+$/, '');
 
 const apiClient = axios.create({
   baseURL: API_URL,
@@ -24,14 +24,17 @@ export async function sendMessage(
 
 /**
  * Stream a message via Server-Sent Events.
- * Calls onChunk for each text token, onMeta when metadata arrives, onDone when finished.
+ * Calls onChunk for each text token, onMeta when metadata arrives, onDone when [DONE] arrives,
+ * or onError(message, fallbackEligible) on failure.
+ * fallbackEligible is true only when streaming transport itself is unavailable/unsupported,
+ * preventing duplicate backend LLM calls when the provider itself already failed.
  */
 export async function streamMessage(
   request: ChatRequest,
   onChunk: (token: string) => void,
   onMeta: (meta: MessageMetadata) => void,
   onDone: () => void,
-  onError: (err: string) => void,
+  onError: (err: string, fallbackEligible?: boolean) => void | Promise<void>,
   signal?: AbortSignal
 ): Promise<void> {
   const url = `${API_URL}/chat/stream`;
@@ -45,8 +48,8 @@ export async function streamMessage(
       signal,
     });
   } catch (err: any) {
-    if (err?.name === 'AbortError') return;
-    onError('Cannot connect to Lyftr AI. Please check your connection.');
+    if (err?.name === 'AbortError' || signal?.aborted) return;
+    await onError('Cannot connect to the backend. Please check if the server is running.', false);
     return;
   }
 
@@ -55,59 +58,92 @@ export async function streamMessage(
     let detail = `Server error (${response.status})`;
     try {
       const json = JSON.parse(text);
-      detail = json.detail || detail;
-    } catch { /* noop */ }
-    onError(detail);
+      if (Array.isArray(json.detail)) {
+        detail = json.detail.map((d: any) => d?.msg || JSON.stringify(d)).join(', ');
+      } else if (json.detail) {
+        detail = String(json.detail);
+      }
+    } catch { /* keep default detail */ }
+    // Only fall back to POST /chat if the /chat/stream endpoint itself isn't supported
+    const fallbackEligible = response.status === 404 || response.status === 405 || response.status === 501;
+    await onError(detail, fallbackEligible);
     return;
   }
 
   const reader = response.body?.getReader();
   if (!reader) {
-    onError('Streaming not supported by browser or server.');
+    await onError('Streaming not supported by browser or server.', true);
     return;
   }
 
   const decoder = new TextDecoder();
   let buffer = '';
+  let receivedDone = false;
+
+  const processLine = async (rawLine: string): Promise<'continue' | 'done' | 'error'> => {
+    const trimmed = rawLine.trim();
+    if (!trimmed || !trimmed.startsWith('data:')) return 'continue';
+    const data = trimmed.slice(5).trim();
+    if (data === '[DONE]') {
+      receivedDone = true;
+      onDone();
+      return 'done';
+    }
+    try {
+      const parsed = JSON.parse(data);
+      if (parsed.token !== undefined) {
+        onChunk(String(parsed.token));
+      } else if (parsed.metadata) {
+        onMeta(parsed.metadata);
+      } else if (parsed.error) {
+        await onError(String(parsed.error), Boolean(parsed.fallback_eligible));
+        return 'error';
+      }
+    } catch {
+      // Ignore non-JSON SSE keep-alive/comment lines
+    }
+    return 'continue';
+  };
 
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
-      if (signal?.aborted) break;
+      if (signal?.aborted) return;
+
+      if (done) {
+        // Flush any remaining trailing line in buffer
+        if (buffer.trim()) {
+          const result = await processLine(buffer);
+          if (result === 'done' || result === 'error') return;
+        }
+        break;
+      }
 
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
 
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data:')) continue;
-        const data = trimmed.slice(5).trim();
-        if (data === '[DONE]') {
-          onDone();
-          return;
-        }
-        try {
-          const parsed = JSON.parse(data);
-          if (parsed.token !== undefined) {
-            onChunk(parsed.token);
-          } else if (parsed.metadata) {
-            onMeta(parsed.metadata);
-          } else if (parsed.error) {
-            onError(parsed.error);
-            return;
-          }
-        } catch { /* non-JSON SSE line, skip */ }
+        if (signal?.aborted) return;
+        const result = await processLine(line);
+        if (result === 'done' || result === 'error') return;
       }
     }
   } catch (err: any) {
     if (err?.name === 'AbortError' || signal?.aborted) return;
-    onError('Stream was interrupted. Please try again.');
+    await onError('Stream was interrupted. Please try again.', false);
+    return;
   } finally {
-    reader.releaseLock();
+    try {
+      reader.releaseLock();
+    } catch { /* ignore */ }
   }
-  onDone();
+
+  if (signal?.aborted) return;
+
+  if (!receivedDone) {
+    await onError('Stream ended unexpectedly before completion. Please try again.', false);
+  }
 }
 
 export async function getSessionMessages(sessionId: string): Promise<{
@@ -140,7 +176,11 @@ export function getErrorMessage(error: unknown): string {
   if (isAxiosLike) {
     const err = error as AxiosError<any>;
     if (err.response?.status === 503) return 'All AI providers are currently unavailable. Please try again later.';
-    if (err.response?.status === 404) return 'Conversation session not found.';
+    if (err.response?.status === 404) {
+      const detail = err.response.data?.detail;
+      if (detail) return String(detail);
+      return 'Requested resource was not found.';
+    }
     if (err.response?.status === 422) {
       const detail = err.response.data?.detail;
       if (Array.isArray(detail)) return detail.map((d: any) => d?.msg || JSON.stringify(d)).join(', ');
